@@ -64,12 +64,14 @@ class CatalogEntry:
     duracion: float  # segundos, ya recortado
     volumen_original_lufs: float | None
     ajuste_db: float
-    origen: str  # "discord" o "carpeta"
+    origen: str  # "discord", "enlace" o "carpeta"
     agregado_por: str | None
     agregado_el: str
     # Tamaño y fecha del .ogg procesado: si no coinciden, alguien lo cambió a mano y se reprocesa.
     bytes: int
     mtime_ns: int
+    fuente: str | None = None  # enlace de donde se sacó, si vino de uno
+    inicio: float = 0.0  # segundo del original desde el que se tomó
 
 
 class SoundLibrary:
@@ -102,11 +104,32 @@ class SoundLibrary:
 
     # ---- Cambios ----------------------------------------------------------------
 
-    async def add_upload(self, source: Path, name: str, user: discord.abc.User) -> CatalogEntry:
-        """Procesa un archivo subido desde Discord y lo agrega (o reemplaza) como `name`."""
+    async def add(
+        self,
+        source: Path,
+        name: str,
+        user: discord.abc.User,
+        *,
+        origen: str,
+        start: float = 0.0,
+        max_seconds: float | None = None,
+        fuente: str | None = None,
+        inicio: float | None = None,
+    ) -> CatalogEntry:
+        """Procesa un archivo (subido o descargado de un enlace) y lo agrega, o reemplaza, como `name`.
+
+        `start` es desde dónde cortar `source`; `inicio` es lo que se anota en el catálogo (para un
+        enlace, el tramo ya viene cortado, así que `start` es 0 pero `inicio` es el del video).
+        """
         async with self._lock:
             old = self._files_on_disk().get(name)
-            entry = await self._process(source, name, origen="discord", agregado_por=str(user), max_seconds=MAX_UPLOAD_SECONDS)
+            entry = await self._process(
+                source, name, origen=origen, agregado_por=str(user), start=start, max_seconds=max_seconds
+            )
+            if fuente is not None or inicio is not None:
+                entry.fuente = fuente
+                entry.inicio = inicio if inicio is not None else start
+                self._save_catalog()
             if old and old.name != entry.archivo:
                 old.unlink(missing_ok=True)
             return entry
@@ -170,12 +193,22 @@ class SoundLibrary:
         return entry.bytes == stat.st_size and entry.mtime_ns == stat.st_mtime_ns
 
     async def _process(
-        self, source: Path, name: str, *, origen: str, agregado_por: str | None, max_seconds: float | None = None
+        self,
+        source: Path,
+        name: str,
+        *,
+        origen: str,
+        agregado_por: str | None,
+        start: float = 0.0,
+        max_seconds: float | None = None,
     ) -> CatalogEntry:
-        loudness, peak, duration = await self._measure(source)
+        loudness, peak, duration = await self._measure(source, start)
         if max_seconds is not None and duration is not None and duration > max_seconds:
             raise UserFacingError(f"El archivo dura más de {max_seconds:.0f} s; súbelo ya recortado.")
+        if start and duration is not None and start >= duration:
+            raise UserFacingError(f"El inicio ({start:.0f} s) es posterior al final del archivo ({duration:.0f} s).")
         gain = _volume_adjustment(loudness, peak)
+        seek = ["-ss", f"{start:.2f}"] if start else []
 
         self.dir.mkdir(exist_ok=True)
         dest = self.dir / f"{name}.ogg"
@@ -183,7 +216,7 @@ class SoundLibrary:
         volume = ["-af", f"volume={gain:.1f}dB"] if abs(gain) >= 0.5 else []
         try:
             returncode, output = await self._ffmpeg(
-                "-y", "-i", str(source), "-vn", "-t", str(MAX_SOUND_SECONDS), *volume,
+                "-y", *seek, "-i", str(source), "-vn", "-t", str(MAX_SOUND_SECONDS), *volume,
                 "-ac", "2", "-ar", "48000", "-c:a", "libopus", "-b:a", "128k", str(tmp),
             )  # fmt: skip
             if returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
@@ -199,7 +232,7 @@ class SoundLibrary:
         stat = dest.stat()
         entry = CatalogEntry(
             archivo=dest.name,
-            duracion=round(min(duration or MAX_SOUND_SECONDS, MAX_SOUND_SECONDS), 2),
+            duracion=round(min(max((duration or MAX_SOUND_SECONDS) - start, 0), MAX_SOUND_SECONDS), 2),
             volumen_original_lufs=round(loudness, 1) if loudness is not None else None,
             ajuste_db=round(gain, 1) if abs(gain) >= 0.5 else 0.0,
             origen=origen,
@@ -207,17 +240,20 @@ class SoundLibrary:
             agregado_el=datetime.now().isoformat(timespec="seconds"),
             bytes=stat.st_size,
             mtime_ns=stat.st_mtime_ns,
+            inicio=round(start, 2),
         )
         self.catalog[name] = entry
         self._save_catalog()
         log.info("Sonido procesado: %s (%+.1f dB, origen %s)", name, entry.ajuste_db, origen)
         return entry
 
-    async def _measure(self, source: Path) -> tuple[float | None, float | None, float | None]:
+    async def _measure(self, source: Path, start: float = 0.0) -> tuple[float | None, float | None, float | None]:
         """(volumen en LUFS, pico en dB, duración total del original). Solo analiza lo que se va a usar."""
+        seek = ["-ss", f"{start:.2f}"] if start else []
         _, output = await self._ffmpeg(
-            "-t", str(MAX_SOUND_SECONDS), "-i", str(source), "-af", "loudnorm=print_format=json", "-f", "null", "-"
-        )
+            *seek, "-t", str(MAX_SOUND_SECONDS), "-i", str(source),
+            "-af", "loudnorm=print_format=json", "-f", "null", "-",
+        )  # fmt: skip
         match = _DURATION_RE.search(output)
         duration = int(match[1]) * 3600 + int(match[2]) * 60 + float(match[3]) if match else None
         try:
@@ -231,21 +267,7 @@ class SoundLibrary:
         return loudness, peak, duration
 
     async def _ffmpeg(self, *args: str) -> tuple[int, str]:
-        """Ejecuta FFmpeg sin bloquear el bot. Devuelve (código de salida, lo que escribió en stderr)."""
-        try:
-            process = await asyncio.create_subprocess_exec(
-                self.ffmpeg_path, "-hide_banner", "-nostdin", *args,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-            )  # fmt: skip
-        except FileNotFoundError as e:
-            raise UserFacingError("No encontré FFmpeg en este PC.") from e
-        try:
-            _, stderr = await asyncio.wait_for(process.communicate(), timeout=FFMPEG_TIMEOUT)
-        except asyncio.TimeoutError as e:
-            process.kill()
-            await process.wait()
-            raise UserFacingError("El archivo tardó demasiado en procesarse.") from e
-        return process.returncode or 0, stderr.decode(errors="replace")
+        return await run_ffmpeg(self.ffmpeg_path, *args)
 
     def _load_catalog(self) -> dict[str, CatalogEntry]:
         try:
@@ -265,6 +287,24 @@ class SoundLibrary:
         data = {name: asdict(entry) for name, entry in sorted(self.catalog.items())}
         tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.catalog_path)
+
+
+async def run_ffmpeg(ffmpeg_path: str, *args: str) -> tuple[int, str]:
+    """Ejecuta FFmpeg sin bloquear el bot. Devuelve (código de salida, lo que escribió en stderr)."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            ffmpeg_path, "-hide_banner", "-nostdin", *args,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        )  # fmt: skip
+    except FileNotFoundError as e:
+        raise UserFacingError("No encontré FFmpeg en este PC.") from e
+    try:
+        _, stderr = await asyncio.wait_for(process.communicate(), timeout=FFMPEG_TIMEOUT)
+    except asyncio.TimeoutError as e:
+        process.kill()
+        await process.wait()
+        raise UserFacingError("El archivo tardó demasiado en procesarse.") from e
+    return process.returncode or 0, stderr.decode(errors="replace")
 
 
 def _volume_adjustment(loudness: float | None, peak: float | None) -> float:

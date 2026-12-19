@@ -18,6 +18,7 @@ from bot.core.errors import UserFacingError
 from bot.utils.formatting import COLOR, truncate
 from bot.utils.volume import get_sound_volume
 
+from . import links
 from .library import MAX_NAME_LENGTH, MAX_UPLOAD_MB, MAX_UPLOAD_SECONDS, SOUNDS_DIR, SoundLibrary, normalize_name
 from .overlay import MAX_SOUND_SECONDS, SoundOverlay, open_sound
 
@@ -98,10 +99,11 @@ class Sounds(commands.Cog, name="Sonidos"):
         await self._play(channel, path)
         await interaction.followup.send(f"🔊 **{path.stem}**", ephemeral=True)
 
-    @app_commands.command(name="sonido-subir", description="Agrega un sonido nuevo desde un archivo de audio o video")
+    @app_commands.command(name="sonido-subir", description="Agrega un sonido desde un archivo de audio o video")
     @app_commands.describe(
         nombre="Cómo se va a llamar (letras, números, - y _)",
-        archivo=f"Audio o video de hasta {MAX_UPLOAD_SECONDS} s y {MAX_UPLOAD_MB} MB; se recorta a {MAX_SOUND_SECONDS} s",
+        archivo=f"Audio o video de hasta {MAX_UPLOAD_SECONDS} s y {MAX_UPLOAD_MB} MB",
+        inicio=f"Desde qué momento tomar los {MAX_SOUND_SECONDS} s, ej: 1:23 (por defecto, el principio)",
         reemplazar="Si ya existe uno con ese nombre, reemplazarlo",
     )
     async def upload(
@@ -109,13 +111,11 @@ class Sounds(commands.Cog, name="Sonidos"):
         interaction: discord.Interaction,
         nombre: str,
         archivo: discord.Attachment,
+        inicio: str | None = None,
         reemplazar: bool = False,
     ) -> None:
-        name = normalize_name(nombre)
-        if not name:
-            raise UserFacingError(f"El nombre debe tener letras o números (máximo {MAX_NAME_LENGTH}).")
-        if self.library.exists(name) and not reemplazar:
-            raise UserFacingError(f"Ya existe `{name}`. Usa `reemplazar: True` para cambiarlo.")
+        name = self._check_new_name(nombre, reemplazar)
+        start = links.parse_time(inicio) if inicio else 0.0
         if archivo.size > MAX_UPLOAD_MB * 1024 * 1024:
             raise UserFacingError(f"El archivo pesa más de {MAX_UPLOAD_MB} MB.")
         content_type = (archivo.content_type or "").split(";")[0]
@@ -123,18 +123,70 @@ class Sounds(commands.Cog, name="Sonidos"):
             raise UserFacingError("Eso no parece un archivo de audio o video.")
 
         await interaction.response.defer()
+        entry = await self._add_from_attachment(archivo, name, interaction.user, start)
+        await self._announce_new(interaction, name, entry, reemplazar)
+
+    @app_commands.command(name="sonido-subir-yt", description="Agrega un sonido desde un enlace (YouTube, TikTok, X, SoundCloud…)")
+    @app_commands.describe(
+        nombre="Cómo se va a llamar (letras, números, - y _)",
+        enlace="Enlace al video o audio",
+        inicio=f"Desde qué momento tomar los {MAX_SOUND_SECONDS} s, ej: 1:23 (si el enlace trae ?t=, se usa ese)",
+        reemplazar="Si ya existe uno con ese nombre, reemplazarlo",
+    )
+    async def upload_link(
+        self,
+        interaction: discord.Interaction,
+        nombre: str,
+        enlace: str,
+        inicio: str | None = None,
+        reemplazar: bool = False,
+    ) -> None:
+        name = self._check_new_name(nombre, reemplazar)
+        start = links.parse_time(inicio) if inicio else None
+
+        await interaction.response.defer()
+        entry, title = await self._add_from_link(enlace, name, interaction.user, start)
+        await self._announce_new(interaction, name, entry, reemplazar, f" desde *{truncate(title, 80)}*")
+
+    def _check_new_name(self, nombre: str, reemplazar: bool) -> str:
+        name = normalize_name(nombre)
+        if not name:
+            raise UserFacingError(f"El nombre debe tener letras o números (máximo {MAX_NAME_LENGTH}).")
+        if self.library.exists(name) and not reemplazar:
+            raise UserFacingError(f"Ya existe `{name}`. Usa `reemplazar: True` para cambiarlo.")
+        return name
+
+    async def _announce_new(
+        self, interaction: discord.Interaction, name: str, entry, reemplazar: bool, source_text: str = ""
+    ) -> None:
+        log.info("%s agregó el sonido %s (%s)", interaction.user, name, entry.origen)
+        verb = "reemplazó" if reemplazar else "agregó"
+        moment = f" (a partir de {links.format_time(entry.inicio)})" if entry.inicio else ""
+        await interaction.followup.send(f"🆕 {interaction.user.mention} {verb} el sonido **{name}**{source_text}{moment}.")
+
+    async def _add_from_attachment(
+        self, archivo: discord.Attachment, name: str, user: discord.abc.User, start: float
+    ):  # -> CatalogEntry
         SOUNDS_DIR.mkdir(exist_ok=True)
         download = SOUNDS_DIR / f".upload-{uuid.uuid4().hex}{Path(archivo.filename).suffix[:10]}"
         try:
             await archivo.save(download)
-            entry = await self.library.add_upload(download, name, interaction.user)
+            return await self.library.add(
+                download, name, user, origen="discord", start=start, max_seconds=MAX_UPLOAD_SECONDS
+            )
         finally:
             download.unlink(missing_ok=True)
 
-        log.info("%s subió el sonido %s", interaction.user, name)
-        trimmed = f" (recortado a {MAX_SOUND_SECONDS} s)" if entry.duracion >= MAX_SOUND_SECONDS else ""
-        verb = "reemplazó" if reemplazar else "agregó"
-        await interaction.followup.send(f"🆕 {interaction.user.mention} {verb} el sonido **{name}**{trimmed}.")
+    async def _add_from_link(self, url: str, name: str, user: discord.abc.User, start: float | None):
+        # Todo lo de enlaces vive en links.py: si yt-dlp falla, solo falla esto, con un mensaje claro.
+        clip = await links.download_clip(url, start, SOUNDS_DIR, self.bot.settings.ffmpeg_path)
+        try:
+            entry = await self.library.add(
+                clip.path, name, user, origen="enlace", fuente=url.strip(), inicio=clip.start
+            )
+        finally:
+            clip.path.unlink(missing_ok=True)
+        return entry, clip.title
 
     @app_commands.command(name="sonido-borrar", description="Elimina un sonido")
     @app_commands.describe(nombre="El sonido a eliminar")
