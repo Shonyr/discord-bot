@@ -80,7 +80,7 @@ class Sounds(commands.Cog, name="Sonidos"):
 
     # ---- Comandos ---------------------------------------------------------------
 
-    @app_commands.command(name="sonidos", description="Reproduce un sonido en tu canal, o lista los que hay")
+    @app_commands.command(name="sonido", description="Reproduce un sonido en tu canal, o lista los que hay")
     @app_commands.describe(nombre="El sonido a reproducir (déjalo vacío para ver la lista)")
     @app_commands.autocomplete(nombre=sound_autocomplete)
     async def sounds(self, interaction: discord.Interaction, nombre: str | None = None) -> None:
@@ -89,7 +89,7 @@ class Sounds(commands.Cog, name="Sonidos"):
             return
 
         if not self.library.exists(nombre):
-            raise UserFacingError(f"No existe el sonido `{nombre}`. Usa `/sonidos` para ver la lista.")
+            raise UserFacingError(f"No existe el sonido `{nombre}`. Usa `/sonido` para ver la lista.")
         channel = self._user_voice_channel(interaction)
 
         await interaction.response.defer(ephemeral=True)
@@ -205,7 +205,7 @@ class Sounds(commands.Cog, name="Sonidos"):
         embed = discord.Embed(title="🔊 Sonidos", color=COLOR)
         if names:
             embed.description = truncate(" · ".join(f"`{n}`" for n in names), 4000)
-            embed.set_footer(text=f"{len(names)} sonidos · /sonidos <nombre> para reproducir · /sonido-subir para agregar")
+            embed.set_footer(text=f"{len(names)} sonidos · /sonido <nombre> para reproducir · /sonido-subir para agregar")
         else:
             embed.description = "No hay sonidos todavía. Agrega uno con `/sonido-subir`."
         return embed

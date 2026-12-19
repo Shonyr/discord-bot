@@ -47,7 +47,7 @@ class GuildPlayer:
         self.queue: deque[Track] = deque()
         self.current: Track | None = None
         self.loop_mode = LoopMode.OFF
-        # Referencia propia al audio de la canción: un sonido (/sonidos) puede envolverlo,
+        # Referencia propia al audio de la canción: un sonido (/sonido) puede envolverlo,
         # así que `vc.source` no siempre es este objeto.
         self._source: discord.PCMVolumeTransformer | None = None
 
@@ -174,7 +174,7 @@ class GuildPlayer:
             volume=get_volume(self.guild.id),
         )
 
-        # Si está sonando un sonido (/sonidos) con el bot sin música, se espera a que termine.
+        # Si está sonando un sonido (/sonido) con el bot sin música, se espera a que termine.
         while vc.is_playing() and vc.is_connected():
             await asyncio.sleep(0.1)
         if vc.is_paused():
