@@ -3,7 +3,12 @@
 __pycache__/
 *.pyc
 logs/
+data/
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Los sonidos son de cada uno: solo se sube la carpeta vacía.
+sounds/*
+!sounds/.gitkeep

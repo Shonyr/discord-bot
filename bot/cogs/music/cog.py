@@ -13,6 +13,7 @@ from discord.ext import commands
 from bot.core.bot import Bot
 from bot.core.errors import UserFacingError
 from bot.utils.formatting import truncate
+from bot.utils.volume import DEFAULT_VOLUME, MAX_VOLUME, get_volume, set_volume
 
 from .embeds import now_playing_embed, queue_embed
 from .player import GuildPlayer, LoopMode
@@ -260,12 +261,29 @@ class Music(commands.Cog, name="Música"):
         icons = {LoopMode.OFF: "➡️", LoopMode.TRACK: "🔂", LoopMode.QUEUE: "🔁"}
         await interaction.response.send_message(f"{icons[player.loop_mode]} Repetición: **{modo.name}**")
 
-    @app_commands.command(name="volumen", description="Cambia el volumen (0-150)")
-    @app_commands.describe(nivel="Porcentaje de volumen")
-    async def volume(self, interaction: discord.Interaction, nivel: app_commands.Range[int, 0, 150]) -> None:
-        player = self._controlling_player(interaction)
-        player.set_volume(nivel / 100)
-        await interaction.response.send_message(f"🔊 Volumen: **{nivel}%**")
+    @app_commands.command(name="volumen", description="Muestra o cambia el volumen general del bot (música y sonidos)")
+    @app_commands.describe(nivel=f"Porcentaje de volumen (por defecto {DEFAULT_VOLUME:.0%})")
+    async def volume(
+        self, interaction: discord.Interaction, nivel: app_commands.Range[int, 0, int(MAX_VOLUME * 100)] | None = None
+    ) -> None:
+        assert interaction.guild is not None
+        if nivel is None:
+            current = get_volume(interaction.guild.id)
+            await interaction.response.send_message(f"🔊 Volumen: **{current:.0%}** (por defecto {DEFAULT_VOLUME:.0%})")
+            return
+
+        # Si el bot está en una llamada, solo puede cambiarlo alguien de esa llamada.
+        vc = interaction.guild.voice_client
+        member = interaction.user
+        assert isinstance(member, discord.Member)
+        if vc and (member.voice is None or member.voice.channel != vc.channel):
+            raise UserFacingError(f"Tienes que estar en {vc.channel.mention} para cambiar el volumen.")  # type: ignore[union-attr]
+
+        set_volume(interaction.guild.id, nivel / 100)
+        player = self.players.get(interaction.guild.id)
+        if player:
+            player.apply_volume(nivel / 100)
+        await interaction.response.send_message(f"🔊 Volumen general: **{nivel}%**")
 
     # ---- Eventos --------------------------------------------------------------
 

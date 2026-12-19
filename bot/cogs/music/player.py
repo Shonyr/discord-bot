@@ -10,13 +10,14 @@ from typing import Callable
 
 import discord
 
+from bot.utils.volume import get_volume
+
 from .embeds import now_playing_embed
 from .source import Track, resolve_stream
 
 log = logging.getLogger(__name__)
 
 IDLE_TIMEOUT = 300  # segundos sin nada en la cola antes de desconectarse
-DEFAULT_VOLUME = 0.5
 
 FFMPEG_BEFORE_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
 FFMPEG_OPTIONS = "-vn"
@@ -46,7 +47,9 @@ class GuildPlayer:
         self.queue: deque[Track] = deque()
         self.current: Track | None = None
         self.loop_mode = LoopMode.OFF
-        self.volume = DEFAULT_VOLUME
+        # Referencia propia al audio de la canción: un sonido (/sonidos) puede envolverlo,
+        # así que `vc.source` no siempre es este objeto.
+        self._source: discord.PCMVolumeTransformer | None = None
 
         self._wakeup = asyncio.Event()  # hay canciones nuevas en la cola
         self._track_done = asyncio.Event()  # terminó la canción actual
@@ -102,11 +105,10 @@ class GuildPlayer:
         self.loop_mode = LoopMode.OFF
         self.skip()
 
-    def set_volume(self, volume: float) -> None:
-        self.volume = volume
-        vc = self.voice_client
-        if vc and isinstance(vc.source, discord.PCMVolumeTransformer):
-            vc.source.volume = volume
+    def apply_volume(self, volume: float) -> None:
+        """Aplica al instante un cambio del volumen general a la canción que está sonando."""
+        if self._source:
+            self._source.volume = volume
 
     async def close(self) -> None:
         """Detiene todo, sale del canal de voz y libera el reproductor."""
@@ -169,10 +171,20 @@ class GuildPlayer:
                 before_options=FFMPEG_BEFORE_OPTIONS,
                 options=FFMPEG_OPTIONS,
             ),
-            volume=self.volume,
+            volume=get_volume(self.guild.id),
         )
 
+        # Si está sonando un sonido (/sonidos) con el bot sin música, se espera a que termine.
+        while vc.is_playing() and vc.is_connected():
+            await asyncio.sleep(0.1)
+        if vc.is_paused():
+            vc.stop()
+        if not vc.is_connected():
+            source.cleanup()
+            return
+
         self.current = track
+        self._source = source
         self._skip_requested = False
         self._track_done.clear()
         vc.play(source, after=self._after_track)
@@ -180,6 +192,7 @@ class GuildPlayer:
 
         await self._track_done.wait()
         self.current = None
+        self._source = None
 
         if self.loop_mode is LoopMode.TRACK and not self._skip_requested:
             self.queue.appendleft(track)
