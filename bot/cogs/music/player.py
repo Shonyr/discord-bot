@@ -17,7 +17,7 @@ from .source import Track, resolve_stream
 
 log = logging.getLogger(__name__)
 
-IDLE_TIMEOUT = 300  # segundos sin nada en la cola antes de desconectarse
+IDLE_TIMEOUT = 120  # segundos sin nada en la cola antes de desconectarse
 
 FFMPEG_BEFORE_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
 FFMPEG_OPTIONS = "-vn"
